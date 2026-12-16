@@ -53,6 +53,34 @@ pageup example.html
 
 This pairing flow never moves a private key between computers. Use `pageup keys list` and `pageup keys revoke KEY_ID` to audit or revoke devices. New keys default to the upload-only role; pass `--role admin` only when the device should also manage keys.
 
+## Publishing profiles
+
+```sh
+pageup --profile personal report.html
+pageup --profile whagons doctor
+pageup profile default whagons
+pageup profile default
+pageup profile default auto
+```
+
+Put `--profile` before the command or file. The built-in profiles use
+`https://pages.gabrielmalek.com` and `https://pageup.whagons.com`, respectively.
+Use `pageup --profile personal init` to generate a personal credential, then have a personal Pageup administrator approve its public key. New named credentials go under
+`pageup/profiles/` in the platform config directory. A profile can also use an
+existing credential in `pageup/config.json` or `pageup-whagons/config.json`
+when its saved endpoint matches the profile.
+
+Without a flag, `pageup` uses its legacy config until you save a default.
+`pageup-whagons` keeps its own legacy default. Existing `PAGEUP_CONFIG`,
+`PAGEUP_ENDPOINT`, and `PAGEUP_PRIVATE_KEY` overrides take precedence over a
+saved default. Explicit profiles use their own on-disk credentials.
+`pageup profile default auto` restores the legacy selection.
+
+With no profile, saved default, or credential environment overrides, plain
+`pageup update` and `pageup delete` can select a built-in service from a full
+URL. A bare UUID uses the active credentials. A full URL must match the
+selected endpoint before Pageup sends a request.
+
 ## CLI
 
 ```text
