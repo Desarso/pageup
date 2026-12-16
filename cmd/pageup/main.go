@@ -39,29 +39,35 @@ func main() {
 }
 
 func run(args []string) error {
+	command, args, err := parseInvocation(os.Args[0], args)
+	if err != nil {
+		return err
+	}
 	if len(args) == 0 {
 		printUsage(os.Stderr)
 		return errors.New("missing HTML file")
 	}
 	switch args[0] {
+	case "profile":
+		return runProfile(args[1:])
 	case "init":
-		return runInit(args[1:])
+		return command.runInit(args[1:])
 	case "upload":
-		return runUpload(args[1:])
+		return command.runUpload(args[1:])
 	case "update":
-		return runUpdate(args[1:])
+		return command.runUpdate(args[1:])
 	case "file", "files":
-		return runFile(args[1:])
+		return command.runFile(args[1:])
 	case "delete":
-		return runDelete(args[1:])
+		return command.runDelete(args[1:])
 	case "keys":
-		return runKeys(args[1:])
+		return command.runKeys(args[1:])
 	case "whoami":
-		return runWhoAmI(args[1:])
+		return command.runWhoAmI(args[1:])
 	case "doctor":
-		return runDoctor(args[1:])
+		return command.runDoctor(args[1:])
 	case "public-key":
-		return runPublicKey(args[1:])
+		return command.runPublicKey(args[1:])
 	case "skill":
 		return runSkill(args[1:])
 	case "version", "--version", "-v":
@@ -71,14 +77,14 @@ func run(args []string) error {
 		printUsage(os.Stdout)
 		return nil
 	default:
-		return runUpload(args)
+		return command.runUpload(args)
 	}
 }
 
-func runInit(args []string) error {
+func (command invocation) runInit(args []string) error {
 	flags := flag.NewFlagSet("init", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	endpoint := flags.String("endpoint", client.DefaultEndpoint, "pageup server origin")
+	endpoint := flags.String("endpoint", "", "pageup server origin")
 	name := flags.String("name", defaultDeviceName(), "name for this device")
 	force := flags.Bool("force", false, "replace existing credentials")
 	jsonOutput := flags.Bool("json", false, "print JSON")
@@ -88,11 +94,15 @@ func runInit(args []string) error {
 	if flags.NArg() != 0 {
 		return errors.New("init does not accept positional arguments")
 	}
-	path, err := client.DefaultConfigPath()
+	profile, err := command.selectedProfile()
 	if err != nil {
 		return err
 	}
-	config, err := client.GenerateConfig(*endpoint, *name)
+	_, path, service, err := command.setupConfig(profile, *endpoint)
+	if err != nil {
+		return err
+	}
+	config, err := client.GenerateConfig(service, *name)
 	if err != nil {
 		return err
 	}
@@ -114,11 +124,15 @@ func runInit(args []string) error {
 	fmt.Printf("Key ID: %s\n", config.KeyID)
 	fmt.Printf("Public key: %s\n\n", publicKeyValue)
 	fmt.Println("Approve this device from an already-authorized computer:")
-	fmt.Printf("  pageup keys add --name %q %s\n", config.Name, publicKeyValue)
+	if profile != "" {
+		fmt.Printf("  pageup --profile %s keys add --name %q %s\n", profile, config.Name, publicKeyValue)
+	} else {
+		fmt.Printf("  pageup keys add --name %q %s\n", config.Name, publicKeyValue)
+	}
 	return nil
 }
 
-func runUpload(args []string) error {
+func (command invocation) runUpload(args []string) error {
 	flags := flag.NewFlagSet("upload", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	jsonOutput := flags.Bool("json", false, "print JSON")
@@ -132,13 +146,13 @@ func runUpload(args []string) error {
 	if hosted, err := isHostedFile(flags.Arg(0)); err != nil {
 		return err
 	} else if hosted {
-		return uploadFiles(flags.Args(), "", *jsonOutput, *openPage)
+		return command.uploadFiles(flags.Args(), "", *jsonOutput, *openPage)
 	}
 	artifact, err := readArtifact(flags.Arg(0))
 	if err != nil {
 		return err
 	}
-	pageup, _, err := configuredClient()
+	pageup, _, err := command.configuredClient("")
 	if err != nil {
 		return err
 	}
@@ -166,7 +180,7 @@ func runUpload(args []string) error {
 	return nil
 }
 
-func runUpdate(args []string) error {
+func (command invocation) runUpdate(args []string) error {
 	flags := flag.NewFlagSet("update", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	jsonOutput := flags.Bool("json", false, "print JSON")
@@ -178,7 +192,7 @@ func runUpdate(args []string) error {
 	if flags.NArg() != 2 {
 		return errors.New("usage: pageup update [--json] [--open] [--name NAME] <URL-or-UUID> <file.html|site-directory|file|->")
 	}
-	pageup, config, err := configuredClient()
+	pageup, config, err := command.configuredClient(flags.Arg(0))
 	if err != nil {
 		return err
 	}
@@ -229,7 +243,7 @@ func runUpdate(args []string) error {
 	return nil
 }
 
-func runFile(args []string) error {
+func (command invocation) runFile(args []string) error {
 	flags := flag.NewFlagSet("file", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	jsonOutput := flags.Bool("json", false, "print JSON")
@@ -244,11 +258,11 @@ func runFile(args []string) error {
 	if *name != "" && flags.NArg() != 1 {
 		return errors.New("--name applies to a single file")
 	}
-	return uploadFiles(flags.Args(), *name, *jsonOutput, *openFile)
+	return command.uploadFiles(flags.Args(), *name, *jsonOutput, *openFile)
 }
 
-func uploadFiles(paths []string, name string, jsonOutput, openFiles bool) error {
-	pageup, _, err := configuredClient()
+func (command invocation) uploadFiles(paths []string, name string, jsonOutput, openFiles bool) error {
+	pageup, _, err := command.configuredClient("")
 	if err != nil {
 		return err
 	}
@@ -402,7 +416,7 @@ func isHostedFile(path string) (bool, error) {
 	}
 }
 
-func runDelete(args []string) error {
+func (command invocation) runDelete(args []string) error {
 	flags := flag.NewFlagSet("delete", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	jsonOutput := flags.Bool("json", false, "print JSON")
@@ -412,7 +426,7 @@ func runDelete(args []string) error {
 	if flags.NArg() != 1 {
 		return errors.New("usage: pageup delete [--json] <file-URL-or-UUID>")
 	}
-	pageup, config, err := configuredClient()
+	pageup, config, err := command.configuredClient(flags.Arg(0))
 	if err != nil {
 		return err
 	}
@@ -436,7 +450,7 @@ func runDelete(args []string) error {
 	return nil
 }
 
-func runKeys(args []string) error {
+func (command invocation) runKeys(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: pageup keys <add|list|revoke>")
 	}
@@ -453,7 +467,7 @@ func runKeys(args []string) error {
 		if *name == "" || flags.NArg() != 1 {
 			return errors.New("usage: pageup keys add --name <device> [--role upload|admin] <public-key>")
 		}
-		pageup, _, err := configuredClient()
+		pageup, _, err := command.configuredClient("")
 		if err != nil {
 			return err
 		}
@@ -478,7 +492,7 @@ func runKeys(args []string) error {
 		if flags.NArg() != 0 {
 			return errors.New("usage: pageup keys list [--json]")
 		}
-		pageup, _, err := configuredClient()
+		pageup, _, err := command.configuredClient("")
 		if err != nil {
 			return err
 		}
@@ -507,7 +521,7 @@ func runKeys(args []string) error {
 		if flags.NArg() != 1 {
 			return errors.New("usage: pageup keys revoke <key-id>")
 		}
-		pageup, _, err := configuredClient()
+		pageup, _, err := command.configuredClient("")
 		if err != nil {
 			return err
 		}
@@ -524,11 +538,11 @@ func runKeys(args []string) error {
 	}
 }
 
-func runWhoAmI(args []string) error {
+func (command invocation) runWhoAmI(args []string) error {
 	if len(args) != 0 {
 		return errors.New("whoami does not accept arguments")
 	}
-	pageup, _, err := configuredClient()
+	pageup, _, err := command.configuredClient("")
 	if err != nil {
 		return err
 	}
@@ -542,11 +556,11 @@ func runWhoAmI(args []string) error {
 	return nil
 }
 
-func runDoctor(args []string) error {
+func (command invocation) runDoctor(args []string) error {
 	if len(args) != 0 {
 		return errors.New("doctor does not accept arguments")
 	}
-	pageup, config, err := configuredClient()
+	pageup, config, err := command.configuredClient("")
 	if err != nil {
 		return err
 	}
@@ -566,11 +580,11 @@ func runDoctor(args []string) error {
 	return nil
 }
 
-func runPublicKey(args []string) error {
+func (command invocation) runPublicKey(args []string) error {
 	if len(args) != 0 {
 		return errors.New("public-key does not accept arguments")
 	}
-	config, err := client.LoadConfig("")
+	config, err := command.loadConfig("")
 	if err != nil {
 		return err
 	}
@@ -710,8 +724,8 @@ func absoluteUserPath(value string) (string, error) {
 	return filepath.Abs(value)
 }
 
-func configuredClient() (*client.Client, client.Config, error) {
-	config, err := client.LoadConfig("")
+func (command invocation) configuredClient(target string) (*client.Client, client.Config, error) {
+	config, err := command.loadConfig(target)
 	if err != nil {
 		return nil, client.Config{}, err
 	}
@@ -824,6 +838,10 @@ func printJSON(value any) error {
 
 func printUsage(writer io.Writer) {
 	fmt.Fprintln(writer, `pageup — private HTML uploads, shareable URLs
+
+Publishing profiles (place --profile first):
+  pageup --profile personal|whagons <command or file>
+  pageup profile default [personal|whagons|auto]
 
 Usage:
   pageup <file.html|site-directory>    upload in one command

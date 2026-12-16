@@ -81,7 +81,11 @@ case ":$PATH:" in
   *":$(dirname "$destination"):"*) ;;
   *) echo "Add $(dirname "$destination") to PATH." ;;
 esac
-echo "Run: pageup init --endpoint $base_url --name \"this computer\""
+if [ "$base_url" = "https://pages.gabrielmalek.com" ]; then
+  echo "Run: pageup --profile personal init, then pageup profile default personal"
+else
+  echo "Run: pageup init --endpoint $base_url --name \"this computer\""
+fi
 `
 	writer.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
@@ -110,7 +114,11 @@ if (($UserPath -split ';') -notcontains $InstallDir) {
   [Environment]::SetEnvironmentVariable('Path', ($UserPath.TrimEnd(';') + ';' + $InstallDir), 'User')
 }
 Write-Host "Installed pageup to $Destination"
-Write-Host "Open a new terminal, then run: pageup init --endpoint $BaseUrl --name 'this computer'"
+if ($BaseUrl -eq 'https://pages.gabrielmalek.com') {
+  Write-Host "Open a new terminal, then run: pageup --profile personal init, then pageup profile default personal"
+} else {
+  Write-Host "Open a new terminal, then run: pageup init --endpoint $BaseUrl --name 'this computer'"
+}
 `
 	writer.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	writer.Header().Set("Cache-Control", "no-store")
