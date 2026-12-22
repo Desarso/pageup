@@ -124,6 +124,42 @@ func (store *KeyStore) Get(id string) (api.Key, bool) {
 	return key, ok
 }
 
+// ResolveRecipient matches selector against a key ID, an exact key name, or a
+// unique case-insensitive key name.
+func (store *KeyStore) ResolveRecipient(selector string) (api.Key, error) {
+	selector = strings.TrimSpace(selector)
+	if selector == "" {
+		return api.Key{}, errors.New("recipient cannot be empty")
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	if key, ok := store.keys[selector]; ok {
+		return key, nil
+	}
+	var exactMatches []api.Key
+	var foldMatches []api.Key
+	for _, key := range store.keys {
+		if key.Name == selector {
+			exactMatches = append(exactMatches, key)
+		} else if strings.EqualFold(key.Name, selector) {
+			foldMatches = append(foldMatches, key)
+		}
+	}
+	if len(exactMatches) == 1 {
+		return exactMatches[0], nil
+	}
+	if len(exactMatches) > 1 {
+		return api.Key{}, fmt.Errorf("recipient %q matches multiple keys; use a key ID instead", selector)
+	}
+	if len(foldMatches) == 1 {
+		return foldMatches[0], nil
+	}
+	if len(foldMatches) > 1 {
+		return api.Key{}, fmt.Errorf("recipient %q matches multiple keys; use a key ID instead", selector)
+	}
+	return api.Key{}, fmt.Errorf("unknown recipient key %q", selector)
+}
+
 func (store *KeyStore) PublicKey(id string) (ed25519.PublicKey, api.Key, bool) {
 	key, ok := store.Get(id)
 	if !ok {

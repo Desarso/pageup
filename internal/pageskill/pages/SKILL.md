@@ -88,7 +88,36 @@ pageup delete FILE_URL
 
 An update keeps the file name unless `--name` is given; after a rename the old URL redirects to the new one. Only the key that shared a file, or an admin, can update or delete it. The server enforces a per-file size limit and reports it in the error when a file is too large.
 
-Files are public to anyone with the URL. Never share credentials, private keys, `.env` files, or logs that may contain secrets. If something sensitive is shared by mistake, delete it immediately with `pageup delete`.
+Files are public to anyone with the URL unless uploaded privately. Never share credentials, private keys, `.env` files, or logs that may contain secrets on a public URL. If something sensitive is shared publicly by mistake, delete it immediately with `pageup delete` (or make a page private with `pageup share --private URL`).
+
+## Private sharing
+
+Use `--private` or `--to` on `pageup`, `pageup file`, or `pageup update` to restrict a file, page, or HTML site to authenticated Pageup CLI downloads:
+
+```sh
+pageup --private path/to/notes.pdf
+pageup --to "Alice laptop" path/to/report.html
+pageup --to all path/to/site
+pageup file --to alice --to bob a.pdf b.log
+```
+
+Private items return `404` on their public URLs. Authorized recipients fetch them with `pageup get`:
+
+```sh
+pageup get URL
+pageup get -o ./output URL
+pageup get --stdout URL
+```
+
+Inspect or change access on an existing file, page, or site with `pageup share`:
+
+```sh
+pageup share URL
+pageup share --add "Bob desktop" URL
+pageup share --remove "Bob desktop" URL
+pageup share --to all URL
+pageup share --public URL
+```
 
 ## Verify and hand off
 

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -25,7 +26,15 @@ const (
 	// HeaderContentSHA256 carries the signed body hash for streamed uploads so
 	// the server can authenticate a request before reading its body.
 	HeaderContentSHA256 = "X-Pageup-Content-SHA256"
-	SignaturePrefix     = "pageup-signature-v1"
+	// HeaderAccess carries a base64url-encoded JSON access policy on private
+	// upload and update requests. When present, it is included in the signature.
+	HeaderAccess     = "X-Pageup-Access"
+	HeaderFileName   = "X-Pageup-File-Name"
+	HeaderFileSHA256 = "X-Pageup-File-SHA256"
+	HeaderPageKind   = "X-Pageup-Page-Kind"
+	HeaderVisibility = "X-Pageup-Visibility"
+	SignaturePrefix  = "pageup-signature-v1"
+	maxAccessHeader  = 64 << 10
 )
 
 func KeyID(publicKey ed25519.PublicKey) string {
@@ -98,14 +107,24 @@ func Canonical(method, path string, timestamp int64, nonce string, body []byte) 
 // CanonicalHash builds the same signing input as Canonical from a body hash,
 // for streamed bodies whose bytes are not held in memory.
 func CanonicalHash(method, path string, timestamp int64, nonce, bodyHash string) []byte {
-	return []byte(strings.Join([]string{
+	return CanonicalHashWithAccess(method, path, timestamp, nonce, bodyHash, "")
+}
+
+// CanonicalHashWithAccess builds the signing input for requests that may also
+// bind an X-Pageup-Access header into the signature.
+func CanonicalHashWithAccess(method, path string, timestamp int64, nonce, bodyHash, access string) []byte {
+	fields := []string{
 		SignaturePrefix,
 		strings.ToUpper(method),
 		path,
 		strconv.FormatInt(timestamp, 10),
 		nonce,
 		bodyHash,
-	}, "\n"))
+	}
+	if access != "" {
+		fields = append(fields, access)
+	}
+	return []byte(strings.Join(fields, "\n"))
 }
 
 func Sign(privateKey ed25519.PrivateKey, method, path string, timestamp int64, nonce string, body []byte) string {
@@ -113,7 +132,11 @@ func Sign(privateKey ed25519.PrivateKey, method, path string, timestamp int64, n
 }
 
 func SignHash(privateKey ed25519.PrivateKey, method, path string, timestamp int64, nonce, bodyHash string) string {
-	signature := ed25519.Sign(privateKey, CanonicalHash(method, path, timestamp, nonce, bodyHash))
+	return SignHashWithAccess(privateKey, method, path, timestamp, nonce, bodyHash, "")
+}
+
+func SignHashWithAccess(privateKey ed25519.PrivateKey, method, path string, timestamp int64, nonce, bodyHash, access string) string {
+	signature := ed25519.Sign(privateKey, CanonicalHashWithAccess(method, path, timestamp, nonce, bodyHash, access))
 	return base64.RawURLEncoding.EncodeToString(signature)
 }
 
@@ -124,10 +147,39 @@ func SignRequest(request *http.Request, privateKey ed25519.PrivateKey, nonce str
 func SignRequestHash(request *http.Request, privateKey ed25519.PrivateKey, nonce, bodyHash string, now time.Time) {
 	publicKey := privateKey.Public().(ed25519.PublicKey)
 	timestamp := now.Unix()
+	access := request.Header.Get(HeaderAccess)
 	request.Header.Set(HeaderKeyID, KeyID(publicKey))
 	request.Header.Set(HeaderTimestamp, strconv.FormatInt(timestamp, 10))
 	request.Header.Set(HeaderNonce, nonce)
-	request.Header.Set(HeaderSignature, SignHash(privateKey, request.Method, request.URL.EscapedPath(), timestamp, nonce, bodyHash))
+	request.Header.Set(HeaderSignature, SignHashWithAccess(privateKey, request.Method, request.URL.EscapedPath(), timestamp, nonce, bodyHash, access))
+}
+
+func EncodeAccessHeader(value any) (string, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > maxAccessHeader {
+		return "", errors.New("access header is too large")
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func DecodeAccessHeader(value string, output any) error {
+	if value == "" {
+		return errors.New("access header is empty")
+	}
+	if len(value) > base64.RawURLEncoding.EncodedLen(maxAccessHeader) {
+		return errors.New("access header is too large")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(value)
+	if err != nil {
+		return errors.New("invalid access header encoding")
+	}
+	if err := json.Unmarshal(raw, output); err != nil {
+		return errors.New("invalid access header JSON")
+	}
+	return nil
 }
 
 func DecodeSignature(value string) ([]byte, error) {
