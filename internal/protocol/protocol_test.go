@@ -69,3 +69,32 @@ func TestCanonicalBindsEveryField(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalBindsAccessHeader(t *testing.T) {
+	bodyHash := BodyHash([]byte("hello"))
+	without := CanonicalHash("POST", "/api/private/pages", 1234, "nonce", bodyHash)
+	empty := CanonicalHashWithAccess("POST", "/api/private/pages", 1234, "nonce", bodyHash, "")
+	if string(without) != string(empty) {
+		t.Fatal("empty access header changed canonical v1 representation")
+	}
+	encoded, err := EncodeAccessHeader(map[string]any{"visibility": "private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	withAccess := CanonicalHashWithAccess("POST", "/api/private/pages", 1234, "nonce", bodyHash, encoded)
+	if string(withAccess) == string(without) {
+		t.Fatal("canonical request did not bind access header")
+	}
+	var decoded map[string]any
+	if err := DecodeAccessHeader(encoded, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded["visibility"] != "private" {
+		t.Fatalf("decoded = %#v", decoded)
+	}
+	for _, invalid := range []string{"", "!!!not-base64!!!", "bm90LWpzb24"} {
+		if err := DecodeAccessHeader(invalid, &decoded); err == nil {
+			t.Fatalf("DecodeAccessHeader(%q) unexpectedly succeeded", invalid)
+		}
+	}
+}

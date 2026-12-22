@@ -103,8 +103,13 @@ func (server *Server) Handler() http.Handler {
 	mux.HandleFunc("/install.ps1", server.handleInstallPowerShell)
 	mux.HandleFunc("/downloads/", server.handleDownload)
 	mux.HandleFunc("/api/pages", server.handleUpload)
-	mux.HandleFunc("/api/pages/", server.handleUpdate)
+	mux.HandleFunc("/api/pages/", server.handlePageAPI)
 	mux.HandleFunc("/api/files/", server.handleFileAPI)
+	mux.HandleFunc("/api/private/pages", server.handlePrivatePageCreate)
+	mux.HandleFunc("/api/private/pages/", server.handlePrivatePageUpdate)
+	mux.HandleFunc("/api/private/files/", server.handlePrivateFileAPI)
+	mux.HandleFunc("/api/access/pages/", server.handlePageAccess)
+	mux.HandleFunc("/api/access/files/", server.handleFileAccess)
 	mux.HandleFunc("/api/keys", server.handleKeys)
 	mux.HandleFunc("/api/keys/", server.handleKey)
 	mux.HandleFunc("/api/whoami", server.handleWhoAmI)
@@ -150,6 +155,22 @@ func (server *Server) handleUpload(writer http.ResponseWriter, request *http.Req
 		methodNotAllowed(writer, http.MethodPost)
 		return
 	}
+	if request.Header.Get(protocol.HeaderAccess) != "" {
+		writeError(writer, http.StatusBadRequest, "use /api/private/pages to set access during upload")
+		return
+	}
+	server.handlePageCreate(writer, request, false)
+}
+
+func (server *Server) handlePrivatePageCreate(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodPost {
+		methodNotAllowed(writer, http.MethodPost)
+		return
+	}
+	server.handlePageCreate(writer, request, true)
+}
+
+func (server *Server) handlePageCreate(writer http.ResponseWriter, request *http.Request, isPrivate bool) {
 	kind, ok := pageKindFromContentType(request.Header.Get("Content-Type"))
 	if !ok {
 		writeError(writer, http.StatusUnsupportedMediaType, "Content-Type must be text/html or "+sitebundle.MediaType)
@@ -171,6 +192,15 @@ func (server *Server) handleUpload(writer http.ResponseWriter, request *http.Req
 		writeError(writer, http.StatusUnauthorized, "authentication failed")
 		return
 	}
+	policy := accessPolicy{Visibility: api.VisibilityPublic}
+	if isPrivate {
+		var err error
+		policy, err = server.parsePrivateUploadAccess(request)
+		if err != nil {
+			writeError(writer, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if len(body) == 0 {
 		writeError(writer, http.StatusBadRequest, "HTML upload cannot be empty")
 		return
@@ -181,7 +211,7 @@ func (server *Server) handleUpload(writer http.ResponseWriter, request *http.Req
 			return
 		}
 	}
-	created, metadata, err := server.createPage(nonce, key, kind, body)
+	created, metadata, err := server.createPage(nonce, key, kind, body, policy)
 	if err != nil {
 		if errors.Is(err, errContentConflict) {
 			writeError(writer, http.StatusConflict, "page id already exists with different content")
@@ -195,24 +225,53 @@ func (server *Server) handleUpload(writer http.ResponseWriter, request *http.Req
 	if !created {
 		status = http.StatusOK
 	}
+	savedPolicy := metadata.access()
 	writeJSON(writer, status, api.UploadResponse{
-		ID:       nonce,
-		URL:      server.pageURL(request, nonce, kind),
-		Created:  created,
-		Revision: metadata.Revision,
+		ID:           nonce,
+		URL:          server.pageURL(request, nonce, kind),
+		Created:      created,
+		Revision:     metadata.Revision,
+		Visibility:   savedPolicy.effectiveVisibility(),
+		AllowAllKeys: savedPolicy.AllowAllKeys,
+		SharedWith:   savedPolicy.SharedWith,
 	})
 }
 
-func (server *Server) handleUpdate(writer http.ResponseWriter, request *http.Request) {
-	if request.Method != http.MethodPut {
-		methodNotAllowed(writer, http.MethodPut)
-		return
-	}
+func (server *Server) handlePageAPI(writer http.ResponseWriter, request *http.Request) {
 	id := strings.TrimPrefix(request.URL.Path, "/api/pages/")
 	if !protocol.IsUUIDv7(id) {
 		http.NotFound(writer, request)
 		return
 	}
+	switch request.Method {
+	case http.MethodGet, http.MethodHead:
+		server.handlePageDownload(writer, request, id)
+	case http.MethodPut:
+		if request.Header.Get(protocol.HeaderAccess) != "" {
+			writeError(writer, http.StatusBadRequest, "use /api/private/pages/ to change access during update")
+			return
+		}
+		server.handlePageUpdate(writer, request, id, false)
+	default:
+		writer.Header().Set("Allow", "GET, HEAD, PUT")
+		writeError(writer, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (server *Server) handlePrivatePageUpdate(writer http.ResponseWriter, request *http.Request) {
+	if request.Method != http.MethodPut {
+		methodNotAllowed(writer, http.MethodPut)
+		return
+	}
+	id := strings.TrimPrefix(request.URL.Path, "/api/private/pages/")
+	if !protocol.IsUUIDv7(id) {
+		http.NotFound(writer, request)
+		return
+	}
+	server.handlePageUpdate(writer, request, id, true)
+}
+
+func (server *Server) handlePageUpdate(writer http.ResponseWriter, request *http.Request, id string, withAccess bool) {
 	kind, ok := pageKindFromContentType(request.Header.Get("Content-Type"))
 	if !ok {
 		writeError(writer, http.StatusUnsupportedMediaType, "Content-Type must be text/html or "+sitebundle.MediaType)
@@ -230,6 +289,15 @@ func (server *Server) handleUpdate(writer http.ResponseWriter, request *http.Req
 	if !ok {
 		return
 	}
+	var accessInput *api.AccessRequest
+	if withAccess {
+		parsed, err := server.parsePrivateUpdateAccess(request)
+		if err != nil {
+			writeError(writer, http.StatusBadRequest, err.Error())
+			return
+		}
+		accessInput = &parsed
+	}
 	if len(body) == 0 {
 		writeError(writer, http.StatusBadRequest, "HTML upload cannot be empty")
 		return
@@ -240,7 +308,7 @@ func (server *Server) handleUpdate(writer http.ResponseWriter, request *http.Req
 			return
 		}
 	}
-	updated, metadata, err := server.updatePage(id, key, kind, body)
+	updated, metadata, err := server.updatePage(id, key, kind, body, accessInput)
 	if errors.Is(err, os.ErrNotExist) {
 		writeError(writer, http.StatusNotFound, "page not found")
 		return
@@ -249,17 +317,80 @@ func (server *Server) handleUpdate(writer http.ResponseWriter, request *http.Req
 		writeError(writer, http.StatusForbidden, "this key cannot update that page")
 		return
 	}
+	var badAccess *accessInputError
+	if errors.As(err, &badAccess) {
+		writeError(writer, http.StatusBadRequest, badAccess.Error())
+		return
+	}
 	if err != nil {
 		server.config.Logger.Error("update page", "page_id", id, "error", err)
 		writeError(writer, http.StatusInternalServerError, "could not update page")
 		return
 	}
+	savedPolicy := metadata.access()
 	writeJSON(writer, http.StatusOK, api.UploadResponse{
-		ID:       id,
-		URL:      server.pageURL(request, id, kind),
-		Updated:  updated,
-		Revision: metadata.Revision,
+		ID:           id,
+		URL:          server.pageURL(request, id, kind),
+		Updated:      updated,
+		Revision:     metadata.Revision,
+		Visibility:   savedPolicy.effectiveVisibility(),
+		AllowAllKeys: savedPolicy.AllowAllKeys,
+		SharedWith:   savedPolicy.SharedWith,
 	})
+}
+
+func (server *Server) handlePageDownload(writer http.ResponseWriter, request *http.Request, id string) {
+	key, _, ok := server.authorize(writer, request, nil, false)
+	if !ok {
+		return
+	}
+	server.pages.Lock()
+	kind, storedPath, body, err := server.readPageContent(id)
+	var info os.FileInfo
+	var metadata pageMetadata
+	var metadataErr error
+	if err == nil {
+		info, err = os.Stat(storedPath)
+		if err == nil {
+			metadata, metadataErr = readPageMetadata(server.pageMetadataPath(id), id)
+		}
+	}
+	server.pages.Unlock()
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(writer, http.StatusNotFound, "page not found")
+		return
+	}
+	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "could not read page")
+		return
+	}
+	policy := accessPolicy{Visibility: api.VisibilityPublic}
+	ownerKeyID := ""
+	if metadataErr == nil {
+		policy = metadata.access()
+		ownerKeyID = metadata.OwnerKeyID
+	} else if !errors.Is(metadataErr, os.ErrNotExist) {
+		server.config.Logger.Error("read page metadata", "page_id", id, "error", metadataErr)
+		writeError(writer, http.StatusInternalServerError, "could not read page")
+		return
+	}
+	if !server.canRead(key, ownerKeyID, policy) {
+		writeError(writer, http.StatusForbidden, "this key cannot access that page")
+		return
+	}
+	header := writer.Header()
+	header.Set("Cache-Control", "private, no-store")
+	header.Set(protocol.HeaderPageKind, string(kind))
+	header.Set(protocol.HeaderVisibility, policy.effectiveVisibility())
+	name := id + ".html"
+	if kind == pageKindSite {
+		name = id + ".site.zip"
+		header.Set("Content-Type", sitebundle.MediaType)
+	} else {
+		header.Set("Content-Type", "text/html; charset=utf-8")
+	}
+	header.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+	http.ServeContent(writer, request, name, info.ModTime(), bytes.NewReader(body))
 }
 
 func (server *Server) handleWhoAmI(writer http.ResponseWriter, request *http.Request) {
@@ -364,8 +495,13 @@ func (server *Server) handlePage(writer http.ResponseWriter, request *http.Reque
 	server.pages.Lock()
 	kind, storedPath, body, err := server.readPageContent(id)
 	var info os.FileInfo
+	var metadata pageMetadata
+	var metadataErr error
 	if err == nil {
 		info, err = os.Stat(storedPath)
+		if err == nil {
+			metadata, metadataErr = readPageMetadata(server.pageMetadataPath(id), id)
+		}
 	}
 	server.pages.Unlock()
 	if errors.Is(err, os.ErrNotExist) {
@@ -373,6 +509,16 @@ func (server *Server) handlePage(writer http.ResponseWriter, request *http.Reque
 		return
 	}
 	if err != nil {
+		writeError(writer, http.StatusInternalServerError, "could not read page")
+		return
+	}
+	if metadataErr == nil {
+		if metadata.access().isPrivate() {
+			http.NotFound(writer, request)
+			return
+		}
+	} else if !errors.Is(metadataErr, os.ErrNotExist) {
+		server.config.Logger.Error("read page metadata", "page_id", id, "error", metadataErr)
 		writeError(writer, http.StatusInternalServerError, "could not read page")
 		return
 	}
@@ -494,7 +640,7 @@ func (server *Server) authorizeHash(writer http.ResponseWriter, request *http.Re
 	if err != nil {
 		return fail("invalid signature encoding")
 	}
-	canonical := protocol.CanonicalHash(request.Method, request.URL.EscapedPath(), timestamp, nonce, bodyHash)
+	canonical := protocol.CanonicalHashWithAccess(request.Method, request.URL.EscapedPath(), timestamp, nonce, bodyHash, request.Header.Get(protocol.HeaderAccess))
 	if !ed25519.Verify(publicKey, canonical, signature) {
 		return fail("invalid signature")
 	}

@@ -14,7 +14,7 @@ https://pages.gabrielmalek.com/f/019e.../screenshot.png
 https://pages.gabrielmalek.com/f/019e.../build.log
 ```
 
-Viewing pages is public so links can be shared. Creating, updating, and managing access require Ed25519-signed requests; the server stores public keys only. Every new upload gets a UUIDv7 URL, existing pages can be updated in place by their creator or an admin, and there is no public page index.
+Viewing public pages and files requires only the URL, while private pages, sites, and files require an authorized Ed25519 key to download via `pageup get`. Creating, updating, sharing, and managing access require Ed25519-signed requests; the server stores public keys only. Every new upload gets a UUIDv7 URL, existing items can be updated in place by their creator or an admin, and there is no public index.
 
 ## Install
 
@@ -77,9 +77,9 @@ saved default. Explicit profiles use their own on-disk credentials.
 `pageup profile default auto` restores the legacy selection.
 
 With no profile, saved default, or credential environment overrides, plain
-`pageup update` and `pageup delete` can select a built-in service from a full
-URL. A bare UUID uses the active credentials. A full URL must match the
-selected endpoint before Pageup sends a request.
+`pageup update`, `pageup get`, `pageup share`, and `pageup delete` can select a
+built-in service from a full URL. A bare UUID uses the active credentials. A
+full URL must match the selected endpoint before Pageup sends a request.
 
 ## CLI
 
@@ -87,6 +87,9 @@ selected endpoint before Pageup sends a request.
 pageup file.html                     upload a file; print its URL
 pageup ./site                        upload an HTML-only directory
 pageup -                             upload HTML from stdin
+pageup --private secret.pdf          upload privately (owner and admins only)
+pageup --to alice --to bob file.pdf  share privately with specific authorized keys
+pageup --to all report.html          share privately with any authorized server key
 pageup --json file.html              return id, URL, and revision state as JSON
 pageup --open file.html              upload and open in the default browser
 pageup update URL file.html          update HTML without changing the URL
@@ -94,9 +97,17 @@ pageup update URL ./site             update or convert to a multi-page site
 pageup update UUID -                 update by id with HTML from stdin
 pageup photo.png                     share a non-HTML file; print its URL
 pageup file a.pdf b.log              share several files, one URL per line
+pageup file --private a.pdf b.log    share several files privately
 pageup file --name out.log -         share stdin under a file name
 pageup update FILE_URL new.pdf       replace a file without changing its URL
 pageup update --name v2.pdf URL f    replace and rename a file
+pageup get URL [-o PATH]             download a file, page, or site (authenticated)
+pageup share URL                     inspect visibility and recipients
+pageup share --to alice URL          replace recipients on an existing item
+pageup share --add bob URL           add a recipient to an existing item
+pageup share --remove bob URL        remove a recipient from an existing item
+pageup share --private URL           restrict an existing item to owner only
+pageup share --public URL            make a private item public
 pageup delete FILE_URL               delete a shared file
 pageup doctor                        test connectivity and authentication
 pageup whoami                        show the active key
@@ -120,11 +131,51 @@ Updates keep the file name unless `--name` is given. The creator key or an admin
 
 Credentials live at `~/.config/pageup/config.json` on Linux, the normal application config directory on macOS/Windows, and always use mode `0600` where supported. `PAGEUP_CONFIG` selects another config file. Headless agents can use `PAGEUP_PRIVATE_KEY` with `PAGEUP_ENDPOINT` instead; treat the private-key value as a secret.
 
+## Private sharing
+
+Any hosted file, HTML page, or HTML site can be uploaded privately by passing `--private` or `--to`:
+
+```sh
+pageup --private notes.pdf
+pageup --to "Alice laptop" report.html
+pageup --to a1b2c3d4e5f60708 --to bob ./private-site
+pageup --to all team-brief.md
+pageup file --to alice build.log artifact.zip
+```
+
+- `--private` restricts access to the creator key and server admins.
+- `--to <key-id-or-name>` implies `--private` and grants read access to the named authorized key(s). Pass `--to` multiple times or comma-separated. Recipients can be specified by key ID or unique key name; the server resolves names against its authorized key store.
+- `--to all` grants read access to any currently authorized key on the server.
+
+Private items are completely blocked on the public `/f/<id>/<name>` and `/<id>` URLs (they return `404 Not Found` without redirecting or leaking filenames). Authorized recipients download them with signed requests using `pageup get`:
+
+```sh
+pageup get https://pages.gabrielmalek.com/f/019e.../notes.pdf
+pageup get -o ./out.pdf https://pages.gabrielmalek.com/f/019e.../notes.pdf
+pageup get --stdout https://pages.gabrielmalek.com/019d...
+pageup get -o ./site-dir https://pages.gabrielmalek.com/019c.../
+```
+
+`pageup get` verifies file SHA-256 digests on download, writes private files with mode `0600` (and private site directories with mode `0700`), refuses to overwrite existing files unless `--force` is passed, and unpacks multi-page HTML sites into a directory (or saves the raw archive when `-o` ends in `.zip`).
+
+Creators and admins can inspect or update access on existing files, pages, and sites without re-uploading content using `pageup share` (or alongside content updates with `pageup update --private|--public|--to`):
+
+```sh
+pageup share URL
+pageup share --add "Bob desktop" URL
+pageup share --remove "Bob desktop" URL
+pageup share --to all URL
+pageup share --private URL
+pageup share --public URL
+```
+
+Revoking a device key (`pageup keys revoke KEY_ID`) immediately revokes its ability to download any private items shared with it. Private uploads use dedicated `/api/private/` endpoints so an older server fails closed (`405`) instead of publishing private content publicly.
+
 ## Security model
 
-Each request signs the HTTP method, path, Unix timestamp, random UUIDv7 nonce, and SHA-256 body hash. The server rejects unknown keys, modified requests, timestamps outside five minutes, and replayed nonces. Admin-only endpoints add, list, or revoke keys. Upload-only keys cannot manage access.
+Each request signs the HTTP method, path, Unix timestamp, random UUIDv7 nonce, SHA-256 body hash, and (when present) the `X-Pageup-Access` header. The server rejects unknown keys, modified requests, timestamps outside five minutes, and replayed nonces. Admin-only endpoints add, list, or revoke keys. Upload-only keys cannot manage access.
 
-Pages and sites are capped at 5 MiB of HTML. Sites are additionally capped at 100 HTML files; archives are validated against path traversal, duplicate paths, non-HTML entries, and expanded-size abuse before storage. Content is stored outside the container on a persistent volume and served as uncached `text/html` so in-place updates appear immediately. Each page records its creator key: that key and admin keys may update it at the same UUID. Legacy pages without ownership metadata are admin-only until an admin updates them once. Anyone with a page URL can view it; UUID randomness and the absence of a listing provide link privacy, not access control.
+Pages and sites are capped at 5 MiB of HTML. Sites are additionally capped at 100 HTML files; archives are validated against path traversal, duplicate paths, non-HTML entries, and expanded-size abuse before storage. Content is stored outside the container on a persistent volume and served as uncached `text/html` so in-place updates appear immediately. Each page and file records its creator key: that key and admin keys may update it or change its access policy at the same UUID. Legacy pages without ownership metadata are admin-only until an admin updates them once. Public pages and files can be viewed by anyone with the URL (UUID randomness and the absence of a listing provide link privacy, not access control); private pages and files return `404` on public URLs and require an authorized key on `/api/files/<id>` or `/api/pages/<id>`.
 
 ## Development
 

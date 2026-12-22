@@ -58,6 +58,10 @@ func run(args []string) error {
 		return command.runUpdate(args[1:])
 	case "file", "files":
 		return command.runFile(args[1:])
+	case "get":
+		return command.runGet(args[1:])
+	case "share":
+		return command.runShare(args[1:])
 	case "delete":
 		return command.runDelete(args[1:])
 	case "keys":
@@ -137,16 +141,26 @@ func (command invocation) runUpload(args []string) error {
 	flags.SetOutput(io.Discard)
 	jsonOutput := flags.Bool("json", false, "print JSON")
 	openPage := flags.Bool("open", false, "open the uploaded page")
+	private := flags.Bool("private", false, "restrict access to owner (or --to recipients)")
+	var recipients stringListFlag
+	flags.Var(&recipients, "to", "share privately with key ID, key name, or all (repeatable)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 1 {
-		return errors.New("usage: pageup [--json] [--open] <file.html|site-directory|file|->; use 'pageup file' for several files")
+		return errors.New("usage: pageup [--private] [--to KEY] [--json] [--open] <file.html|site-directory|file|->; use 'pageup file' for several files")
+	}
+	access, err := buildUploadAccess(*private, recipients)
+	if err != nil {
+		return err
+	}
+	if *openPage && access != nil {
+		return errors.New("--open cannot be used with private uploads (use 'pageup get' to fetch private content)")
 	}
 	if hosted, err := isHostedFile(flags.Arg(0)); err != nil {
 		return err
 	} else if hosted {
-		return command.uploadFiles(flags.Args(), "", *jsonOutput, *openPage)
+		return command.uploadFiles(flags.Args(), "", access, *jsonOutput, *openPage)
 	}
 	artifact, err := readArtifact(flags.Arg(0))
 	if err != nil {
@@ -160,9 +174,9 @@ func (command invocation) runUpload(args []string) error {
 	defer cancel()
 	var result api.UploadResponse
 	if artifact.site {
-		result, err = pageup.UploadSite(context, artifact.body)
+		result, err = pageup.UploadSiteWithAccess(context, artifact.body, access)
 	} else {
-		result, err = pageup.Upload(context, artifact.body)
+		result, err = pageup.UploadWithAccess(context, artifact.body, access)
 	}
 	if err != nil {
 		return err
@@ -186,11 +200,22 @@ func (command invocation) runUpdate(args []string) error {
 	jsonOutput := flags.Bool("json", false, "print JSON")
 	openPage := flags.Bool("open", false, "open the updated page")
 	name := flags.String("name", "", "rename a hosted file")
+	private := flags.Bool("private", false, "restrict access to owner (or --to recipients)")
+	public := flags.Bool("public", false, "make accessible to anyone with the URL")
+	var recipients stringListFlag
+	flags.Var(&recipients, "to", "share privately with key ID, key name, or all (repeatable)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() != 2 {
-		return errors.New("usage: pageup update [--json] [--open] [--name NAME] <URL-or-UUID> <file.html|site-directory|file|->")
+		return errors.New("usage: pageup update [--private|--public|--to KEY] [--json] [--open] [--name NAME] <URL-or-UUID> <file.html|site-directory|file|->")
+	}
+	access, err := buildUpdateAccess(*private, *public, recipients)
+	if err != nil {
+		return err
+	}
+	if *openPage && access != nil && access.Visibility == api.VisibilityPrivate {
+		return errors.New("--open cannot be used with private updates (use 'pageup get' to fetch private content)")
 	}
 	pageup, config, err := command.configuredClient(flags.Arg(0))
 	if err != nil {
@@ -210,7 +235,7 @@ func (command invocation) runUpdate(args []string) error {
 		}
 	}
 	if kind == targetFile {
-		return updateFile(pageup, id, flags.Arg(1), *name, *jsonOutput, *openPage)
+		return updateFile(pageup, id, flags.Arg(1), *name, access, *jsonOutput, *openPage)
 	}
 	if *name != "" {
 		return errors.New("--name applies only to hosted files")
@@ -223,9 +248,9 @@ func (command invocation) runUpdate(args []string) error {
 	defer cancel()
 	var result api.UploadResponse
 	if artifact.site {
-		result, err = pageup.UpdateSite(ctx, id, artifact.body)
+		result, err = pageup.UpdateSiteWithAccess(ctx, id, artifact.body, access)
 	} else {
-		result, err = pageup.Update(ctx, id, artifact.body)
+		result, err = pageup.UpdateWithAccess(ctx, id, artifact.body, access)
 	}
 	if err != nil {
 		return err
@@ -249,19 +274,29 @@ func (command invocation) runFile(args []string) error {
 	jsonOutput := flags.Bool("json", false, "print JSON")
 	openFile := flags.Bool("open", false, "open the uploaded files")
 	name := flags.String("name", "", "published file name")
+	private := flags.Bool("private", false, "restrict access to owner (or --to recipients)")
+	var recipients stringListFlag
+	flags.Var(&recipients, "to", "share privately with key ID, key name, or all (repeatable)")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
 	if flags.NArg() == 0 {
-		return errors.New("usage: pageup file [--json] [--open] [--name NAME] <path...|->")
+		return errors.New("usage: pageup file [--private] [--to KEY] [--json] [--open] [--name NAME] <path...|->")
 	}
 	if *name != "" && flags.NArg() != 1 {
 		return errors.New("--name applies to a single file")
 	}
-	return command.uploadFiles(flags.Args(), *name, *jsonOutput, *openFile)
+	access, err := buildUploadAccess(*private, recipients)
+	if err != nil {
+		return err
+	}
+	if *openFile && access != nil {
+		return errors.New("--open cannot be used with private uploads (use 'pageup get' to fetch private content)")
+	}
+	return command.uploadFiles(flags.Args(), *name, access, *jsonOutput, *openFile)
 }
 
-func (command invocation) uploadFiles(paths []string, name string, jsonOutput, openFiles bool) error {
+func (command invocation) uploadFiles(paths []string, name string, access *api.AccessRequest, jsonOutput, openFiles bool) error {
 	pageup, _, err := command.configuredClient("")
 	if err != nil {
 		return err
@@ -270,7 +305,7 @@ func (command invocation) uploadFiles(paths []string, name string, jsonOutput, o
 	defer cancel()
 	results := make([]api.FileResponse, 0, len(paths))
 	for _, path := range paths {
-		result, err := uploadFile(ctx, pageup, path, name)
+		result, err := uploadFile(ctx, pageup, path, name, access)
 		if err != nil {
 			if jsonOutput && len(results) > 0 {
 				printJSON(results)
@@ -303,7 +338,7 @@ func (command invocation) uploadFiles(paths []string, name string, jsonOutput, o
 	return nil
 }
 
-func uploadFile(ctx context.Context, pageup *client.Client, path, name string) (api.FileResponse, error) {
+func uploadFile(ctx context.Context, pageup *client.Client, path, name string, access *api.AccessRequest) (api.FileResponse, error) {
 	if name == "" {
 		if path == "-" {
 			return api.FileResponse{}, errors.New("--name is required when sharing standard input")
@@ -315,10 +350,10 @@ func uploadFile(ctx context.Context, pageup *client.Client, path, name string) (
 		return api.FileResponse{}, err
 	}
 	defer closeContent()
-	return pageup.UploadFile(ctx, name, content)
+	return pageup.UploadFileWithAccess(ctx, name, content, access)
 }
 
-func updateFile(pageup *client.Client, id, path, name string, jsonOutput, openFile bool) error {
+func updateFile(pageup *client.Client, id, path, name string, access *api.AccessRequest, jsonOutput, openFile bool) error {
 	content, closeContent, err := openFileContent(path)
 	if err != nil {
 		return err
@@ -326,7 +361,7 @@ func updateFile(pageup *client.Client, id, path, name string, jsonOutput, openFi
 	defer closeContent()
 	ctx, cancel := context.WithTimeout(context.Background(), fileTransferTimeout)
 	defer cancel()
-	result, err := pageup.UpdateFile(ctx, id, name, content)
+	result, err := pageup.UpdateFileWithAccess(ctx, id, name, content, access)
 	if err != nil {
 		return err
 	}
@@ -849,6 +884,8 @@ Usage:
   pageup <file>                       share any other file (image, PDF, log, archive)
   pageup file <path...|->             share one or more files, one URL per line
   pageup update URL <path|->          replace a page, site, or file at the same URL
+  pageup get [-o PATH] URL            download a file, page, or site (authenticated)
+  pageup share [flags] URL            inspect or change access on a file, page, or site
   pageup delete FILE_URL              delete a shared file
   pageup init [--endpoint URL]        create this device's key pair
   pageup keys add --name NAME PUBKEY  authorize another device
@@ -862,12 +899,25 @@ Usage:
   pageup version                      print the CLI version
 
 Upload options (place before the file):
-  --json  emit a machine-readable result
-  --open  open the resulting URL
+  --private          restrict access to owner (and admins); public URL returns 404
+  --to KEY|NAME|all  share privately with specific key(s) or any authorized key
+  --json             emit a machine-readable result
+  --open             open the resulting URL (public uploads only)
 
 Update options (place before the URL):
   pageup update --json URL file.html  emit revision and update state as JSON
   pageup update --open UUID file.html update by id and open the page
+  --private / --public / --to KEY     change access alongside an update
+
+Private sharing:
+  pageup --private secret.pdf         upload privately (owner only)
+  pageup --to alice --to bob f.pdf    share privately with specific keys
+  pageup --to all report.html         share with any authorized key on the server
+  pageup get URL [-o PATH]            download via signed CLI request
+  pageup share URL                    inspect current visibility and recipients
+  pageup share --add bob URL          add a recipient to an existing item
+  pageup share --remove bob URL       remove a recipient from an existing item
+  pageup share --public URL           make a private item public
 
 HTML site directories:
   Include index.html at the root and up to 100 .html files total.

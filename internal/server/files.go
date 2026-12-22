@@ -35,17 +35,41 @@ const (
 var errObjectTooLarge = errors.New("object exceeds the storage size limit")
 
 type fileMetadata struct {
-	Version     int       `json:"version"`
-	ID          string    `json:"id"`
-	OwnerKeyID  string    `json:"owner_key_id"`
-	Name        string    `json:"name"`
-	ContentType string    `json:"content_type"`
-	Size        int64     `json:"size"`
-	SHA256      string    `json:"sha256"`
-	Blob        string    `json:"blob"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
-	Revision    uint64    `json:"revision"`
+	Version      int       `json:"version"`
+	ID           string    `json:"id"`
+	OwnerKeyID   string    `json:"owner_key_id"`
+	Visibility   string    `json:"visibility,omitempty"`
+	AllowAllKeys bool      `json:"allow_all_keys,omitempty"`
+	SharedWith   []string  `json:"shared_with,omitempty"`
+	Name         string    `json:"name"`
+	ContentType  string    `json:"content_type"`
+	Size         int64     `json:"size"`
+	SHA256       string    `json:"sha256"`
+	Blob         string    `json:"blob"`
+	CreatedAt    time.Time `json:"created_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	Revision     uint64    `json:"revision"`
+}
+
+func (metadata fileMetadata) access() accessPolicy {
+	return accessPolicy{
+		Visibility:   metadata.Visibility,
+		AllowAllKeys: metadata.AllowAllKeys,
+		SharedWith:   metadata.SharedWith,
+	}.normalized()
+}
+
+func (metadata *fileMetadata) setAccess(policy accessPolicy) {
+	normalized := policy.normalized()
+	if normalized.isPrivate() {
+		metadata.Visibility = api.VisibilityPrivate
+		metadata.AllowAllKeys = normalized.AllowAllKeys
+		metadata.SharedWith = normalized.SharedWith
+	} else {
+		metadata.Visibility = ""
+		metadata.AllowAllKeys = false
+		metadata.SharedWith = nil
+	}
 }
 
 // spooledUpload is an authenticated request body that matched its signed hash,
@@ -101,6 +125,60 @@ var fileContentTypes = map[string]string{
 func (server *Server) handleFileAPI(writer http.ResponseWriter, request *http.Request) {
 	segments := strings.Split(strings.TrimPrefix(request.URL.EscapedPath(), "/api/files/"), "/")
 	switch request.Method {
+	case http.MethodGet, http.MethodHead:
+		if len(segments) != 1 || !protocol.IsUUIDv7(segments[0]) {
+			http.NotFound(writer, request)
+			return
+		}
+		server.handleFileDownload(writer, request, segments[0])
+	case http.MethodPost:
+		if len(segments) != 1 {
+			http.NotFound(writer, request)
+			return
+		}
+		if request.Header.Get(protocol.HeaderAccess) != "" {
+			writeError(writer, http.StatusBadRequest, "use /api/private/files/ to set access during upload")
+			return
+		}
+		name, ok := parseFileName(segments[0])
+		if !ok {
+			writeError(writer, http.StatusBadRequest, "invalid file name")
+			return
+		}
+		server.handleFileCreate(writer, request, name, false)
+	case http.MethodPut:
+		if len(segments) > 2 || !protocol.IsUUIDv7(segments[0]) {
+			http.NotFound(writer, request)
+			return
+		}
+		if request.Header.Get(protocol.HeaderAccess) != "" {
+			writeError(writer, http.StatusBadRequest, "use /api/private/files/ to change access during update")
+			return
+		}
+		name := ""
+		if len(segments) == 2 {
+			var ok bool
+			if name, ok = parseFileName(segments[1]); !ok {
+				writeError(writer, http.StatusBadRequest, "invalid file name")
+				return
+			}
+		}
+		server.handleFileUpdate(writer, request, segments[0], name, false)
+	case http.MethodDelete:
+		if len(segments) != 1 || !protocol.IsUUIDv7(segments[0]) {
+			http.NotFound(writer, request)
+			return
+		}
+		server.handleFileDelete(writer, request, segments[0])
+	default:
+		writer.Header().Set("Allow", "GET, HEAD, POST, PUT, DELETE")
+		writeError(writer, http.StatusMethodNotAllowed, "method not allowed")
+	}
+}
+
+func (server *Server) handlePrivateFileAPI(writer http.ResponseWriter, request *http.Request) {
+	segments := strings.Split(strings.TrimPrefix(request.URL.EscapedPath(), "/api/private/files/"), "/")
+	switch request.Method {
 	case http.MethodPost:
 		if len(segments) != 1 {
 			http.NotFound(writer, request)
@@ -111,7 +189,7 @@ func (server *Server) handleFileAPI(writer http.ResponseWriter, request *http.Re
 			writeError(writer, http.StatusBadRequest, "invalid file name")
 			return
 		}
-		server.handleFileCreate(writer, request, name)
+		server.handleFileCreate(writer, request, name, true)
 	case http.MethodPut:
 		if len(segments) > 2 || !protocol.IsUUIDv7(segments[0]) {
 			http.NotFound(writer, request)
@@ -125,23 +203,26 @@ func (server *Server) handleFileAPI(writer http.ResponseWriter, request *http.Re
 				return
 			}
 		}
-		server.handleFileUpdate(writer, request, segments[0], name)
-	case http.MethodDelete:
-		if len(segments) != 1 || !protocol.IsUUIDv7(segments[0]) {
-			http.NotFound(writer, request)
-			return
-		}
-		server.handleFileDelete(writer, request, segments[0])
+		server.handleFileUpdate(writer, request, segments[0], name, true)
 	default:
-		writer.Header().Set("Allow", "POST, PUT, DELETE")
+		writer.Header().Set("Allow", "POST, PUT")
 		writeError(writer, http.StatusMethodNotAllowed, "method not allowed")
 	}
 }
 
-func (server *Server) handleFileCreate(writer http.ResponseWriter, request *http.Request, name string) {
+func (server *Server) handleFileCreate(writer http.ResponseWriter, request *http.Request, name string, isPrivate bool) {
 	key, nonce, declared, ok := server.authorizeFileUpload(writer, request)
 	if !ok {
 		return
+	}
+	policy := accessPolicy{Visibility: api.VisibilityPublic}
+	if isPrivate {
+		var err error
+		policy, err = server.parsePrivateUploadAccess(request)
+		if err != nil {
+			writeError(writer, http.StatusBadRequest, err.Error())
+			return
+		}
 	}
 	upload, ok := server.spoolUpload(writer, request, declared)
 	if !ok {
@@ -163,6 +244,7 @@ func (server *Server) handleFileCreate(writer http.ResponseWriter, request *http
 		UpdatedAt:   now,
 		Revision:    1,
 	}
+	metadata.setAccess(policy)
 	if !server.storeFileBlob(writer, request, metadata, upload) {
 		return
 	}
@@ -182,20 +264,67 @@ func (server *Server) handleFileCreate(writer http.ResponseWriter, request *http
 	writeJSON(writer, http.StatusCreated, response)
 }
 
-func (server *Server) handleFileUpdate(writer http.ResponseWriter, request *http.Request, id, name string) {
+func (server *Server) handleFileUpdate(writer http.ResponseWriter, request *http.Request, id, name string, withAccess bool) {
 	key, nonce, declared, ok := server.authorizeFileUpload(writer, request)
 	if !ok {
 		return
+	}
+	var accessInput *api.AccessRequest
+	if withAccess {
+		parsed, err := server.parsePrivateUpdateAccess(request)
+		if err != nil {
+			writeError(writer, http.StatusBadRequest, err.Error())
+			return
+		}
+		accessInput = &parsed
 	}
 	current, err := server.readFileMetadata(id)
 	if !server.allowFileChange(writer, id, key, current, err) {
 		return
 	}
+	if accessInput != nil {
+		if _, err := server.applyAccessUpdate(current.access(), *accessInput); err != nil {
+			writeError(writer, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
 	if name == "" {
 		name = current.Name
 	}
 	if declared == current.SHA256 && name == current.Name {
-		writeJSON(writer, http.StatusOK, server.fileResponse(request, current))
+		if accessInput == nil {
+			writeJSON(writer, http.StatusOK, server.fileResponse(request, current))
+			return
+		}
+		server.files.Lock()
+		previous, err := server.readFileMetadata(id)
+		if !server.allowFileChange(writer, id, key, previous, err) {
+			server.files.Unlock()
+			return
+		}
+		nextPolicy, err := server.applyAccessUpdate(previous.access(), *accessInput)
+		if err != nil {
+			server.files.Unlock()
+			writeError(writer, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated := previous
+		changed := !previous.access().equal(nextPolicy)
+		if changed {
+			updated.setAccess(nextPolicy)
+			updated.UpdatedAt = server.config.Now().UTC()
+			updated.Revision++
+			if _, err := server.writeFileMetadata(updated, false); err != nil {
+				server.files.Unlock()
+				server.config.Logger.Error("write file metadata", "file_id", id, "error", err)
+				writeError(writer, http.StatusInternalServerError, "could not update file")
+				return
+			}
+		}
+		server.files.Unlock()
+		response := server.fileResponse(request, updated)
+		response.Updated = changed
+		writeJSON(writer, http.StatusOK, response)
 		return
 	}
 	upload, ok := server.spoolUpload(writer, request, declared)
@@ -225,6 +354,16 @@ func (server *Server) handleFileUpdate(writer http.ResponseWriter, request *http
 		return
 	}
 	updated := previous
+	if accessInput != nil {
+		nextPolicy, err := server.applyAccessUpdate(previous.access(), *accessInput)
+		if err != nil {
+			server.files.Unlock()
+			server.store.Delete(newBlobKey)
+			writeError(writer, http.StatusBadRequest, err.Error())
+			return
+		}
+		updated.setAccess(nextPolicy)
+	}
 	updated.Name = replacement.Name
 	updated.ContentType = replacement.ContentType
 	updated.Size = replacement.Size
@@ -246,6 +385,63 @@ func (server *Server) handleFileUpdate(writer http.ResponseWriter, request *http
 	response := server.fileResponse(request, updated)
 	response.Updated = true
 	writeJSON(writer, http.StatusOK, response)
+}
+
+func (server *Server) handleFileDownload(writer http.ResponseWriter, request *http.Request, id string) {
+	key, _, ok := server.authorize(writer, request, nil, false)
+	if !ok {
+		return
+	}
+	metadata, err := server.readFileMetadata(id)
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(writer, http.StatusNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		server.config.Logger.Error("read file metadata", "file_id", id, "error", err)
+		writeError(writer, http.StatusInternalServerError, "could not read file")
+		return
+	}
+	if !server.canRead(key, metadata.OwnerKeyID, metadata.access()) {
+		writeError(writer, http.StatusForbidden, "this key cannot access that file")
+		return
+	}
+	content, err := server.store.OpenStream(request.Context(), fileBlobKey(id, metadata.Blob), metadata.Size)
+	if errors.Is(err, os.ErrNotExist) {
+		metadata, err = server.readFileMetadata(id)
+		if err == nil {
+			if !server.canRead(key, metadata.OwnerKeyID, metadata.access()) {
+				writeError(writer, http.StatusForbidden, "this key cannot access that file")
+				return
+			}
+			content, err = server.store.OpenStream(request.Context(), fileBlobKey(id, metadata.Blob), metadata.Size)
+		}
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		writeError(writer, http.StatusNotFound, "file not found")
+		return
+	}
+	if err != nil {
+		server.config.Logger.Error("open file content", "file_id", id, "error", err)
+		writeError(writer, http.StatusInternalServerError, "could not read file")
+		return
+	}
+	defer content.Close()
+
+	disposition := "attachment"
+	if value := mime.FormatMediaType(disposition, map[string]string{"filename": metadata.Name}); value != "" {
+		disposition = value
+	}
+	header := writer.Header()
+	header.Set("Content-Type", metadata.ContentType)
+	header.Set("Content-Disposition", disposition)
+	header.Set("Cache-Control", "private, no-store")
+	header.Set("ETag", `"`+metadata.SHA256+`"`)
+	header.Set(protocol.HeaderFileName, url.PathEscape(metadata.Name))
+	header.Set(protocol.HeaderFileSHA256, metadata.SHA256)
+	header.Set(protocol.HeaderVisibility, metadata.access().effectiveVisibility())
+	extendTransferDeadlines(writer)
+	http.ServeContent(writer, request, metadata.Name, metadata.UpdatedAt, content)
 }
 
 func (server *Server) handleFileDelete(writer http.ResponseWriter, request *http.Request, id string) {
@@ -292,6 +488,10 @@ func (server *Server) handleFile(writer http.ResponseWriter, request *http.Reque
 	if err != nil {
 		server.config.Logger.Error("read file metadata", "file_id", id, "error", err)
 		writeError(writer, http.StatusInternalServerError, "could not read file")
+		return
+	}
+	if metadata.access().isPrivate() {
+		http.NotFound(writer, request)
 		return
 	}
 	if name, err := url.PathUnescape(segment); !hasName || err != nil || name != metadata.Name {
@@ -437,9 +637,14 @@ func (server *Server) readFileMetadata(id string) (fileMetadata, error) {
 	if err := json.Unmarshal(object.Body, &metadata); err != nil {
 		return fileMetadata{}, fmt.Errorf("parse file metadata: %w", err)
 	}
+	rawPolicy := accessPolicy{
+		Visibility:   metadata.Visibility,
+		AllowAllKeys: metadata.AllowAllKeys,
+		SharedWith:   metadata.SharedWith,
+	}
 	if metadata.Version != fileMetadataVersion || metadata.ID != id || metadata.OwnerKeyID == "" || !validFileName(metadata.Name) ||
 		metadata.ContentType == "" || metadata.Size < 0 || !validSHA256(metadata.SHA256) || !protocol.IsUUIDv7(metadata.Blob) ||
-		metadata.CreatedAt.IsZero() || metadata.UpdatedAt.IsZero() || metadata.Revision == 0 {
+		metadata.CreatedAt.IsZero() || metadata.UpdatedAt.IsZero() || metadata.Revision == 0 || !rawPolicy.valid() {
 		return fileMetadata{}, errors.New("invalid file metadata")
 	}
 	return metadata, nil
@@ -453,15 +658,23 @@ func (server *Server) writeFileMetadata(metadata fileMetadata, createOnly bool) 
 	return server.store.Put(fileMetadataKey(metadata.ID), append(data, '\n'), createOnly)
 }
 
+func (server *Server) fileURL(request *http.Request, metadata fileMetadata) string {
+	return server.publicURL(request) + "/f/" + metadata.ID + "/" + url.PathEscape(metadata.Name)
+}
+
 func (server *Server) fileResponse(request *http.Request, metadata fileMetadata) api.FileResponse {
+	policy := metadata.access()
 	return api.FileResponse{
-		ID:          metadata.ID,
-		URL:         server.publicURL(request) + "/f/" + metadata.ID + "/" + url.PathEscape(metadata.Name),
-		Name:        metadata.Name,
-		ContentType: metadata.ContentType,
-		Size:        metadata.Size,
-		SHA256:      metadata.SHA256,
-		Revision:    metadata.Revision,
+		ID:           metadata.ID,
+		URL:          server.fileURL(request, metadata),
+		Name:         metadata.Name,
+		ContentType:  metadata.ContentType,
+		Size:         metadata.Size,
+		SHA256:       metadata.SHA256,
+		Revision:     metadata.Revision,
+		Visibility:   policy.effectiveVisibility(),
+		AllowAllKeys: policy.AllowAllKeys,
+		SharedWith:   policy.SharedWith,
 	}
 }
 
