@@ -1,6 +1,6 @@
 ---
 name: pages
-description: Create, update, and publish self-contained HTML artifacts and small HTML-only sites, and share files such as screenshots, images, PDFs, logs, data exports, archives, and recordings, through the authenticated Pageup CLI. Use when Codex should present project completion or progress in a polished shareable page, publish or revise a status report, handoff, demo, comparison, dashboard, or visual explanation, keep an existing Pageup URL current, upload HTML for human review at pages.gabrielmalek.com, or give a person or agent a link to any file.
+description: Create, update, and publish self-contained HTML artifacts and small HTML-only sites, and share files such as screenshots, images, PDFs, logs, data exports, archives, and recordings, through the authenticated Pageup CLI. Use to present project completion or progress in a polished shareable page, publish or revise a status report, handoff, demo, comparison, dashboard, or visual explanation, keep an existing Pageup URL current, upload HTML for human review at pages.gabrielmalek.com, or give a person or agent a link to any file.
 ---
 
 # Pages
